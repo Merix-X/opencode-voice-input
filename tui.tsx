@@ -12,12 +12,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 /** Translate text via the NeMo-Speech.cpp /v1/translations endpoint. Returns the original text on failure. */
-async function translateText(text: string): Promise<string> {
+async function translateText(text: string, s: Settings): Promise<string> {
   try {
-    const res = await fetch(`${TRANSLATE_URL}/v1/translations`, {
+    const res = await fetch(`${s.asrUrl}/v1/translations`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...(API_KEY ? { Authorization: `Bearer ${API_KEY}` } : {}) },
-      body: JSON.stringify({ input: text, source_language: TRANSLATE_SRC, target_language: TRANSLATE_TGT }),
+      body: JSON.stringify({ input: text, source_language: s.translateSrc, target_language: s.translateTgt }),
       signal: AbortSignal.timeout(TRANSLATE_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -34,13 +34,13 @@ async function translateText(text: string): Promise<string> {
 const CLEANUP_SYSTEM = `You are a transcript cleanup engine. The user dictates in English (occasionally mixing Czech). Fix only clear errors: spelling, grammar, punctuation, casing. Keep the speaker's wording, style and meaning as much as possible. Do NOT add information, do NOT answer questions, do NOT translate, do NOT reformat or wrap in quotes. If anything is ambiguous, keep it. Output ONLY the cleaned text, nothing else.`;
 
 /** Run the raw transcript through the local Ollama cleanup model. Returns raw text on failure. */
-async function cleanupTranscript(raw: string): Promise<string> {
+async function cleanupTranscript(raw: string, s: Settings): Promise<string> {
   try {
-    const res = await fetch(`${CLEANUP_URL}/api/chat`, {
+    const res = await fetch(`${s.ollamaUrl}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        model: CLEANUP_MODEL,
+        model: s.cleanupModel,
         messages: [
           { role: "system", content: CLEANUP_SYSTEM },
           { role: "user", content: raw },
@@ -64,25 +64,43 @@ async function cleanupTranscript(raw: string): Promise<string> {
 // Minimal shape of the OpenTUI text renderable's editor surface used here.
 type EditorRenderable = { insertText(text: string): void };
 const PLUGIN_ID = "voice.input";
-// Local NeMo-Speech.cpp server (verified live at build time).
-const ASR_URL = (process.env.OPENCODE_VOICE_ASR_URL as string | undefined) ?? "http://192.168.1.65:8080";
+
+/** User-editable settings, persisted in the OpenCode TUI storage ("voice.settings"). */
+type Settings = {
+  /** NeMo-Speech.cpp base URL (serves /v1/audio/transcriptions and /v1/translations). */
+  asrUrl: string;
+  /** Ollama base URL for the cleanup model. */
+  ollamaUrl: string;
+  /** ASR language code (Parakeet TDT v3 supports cs, de, en, ...). */
+  asrLang: string;
+  /** Translate the transcript before cleanup. */
+  translate: boolean;
+  translateSrc: string;
+  translateTgt: string;
+  /** Run the Ollama cleanup pass. */
+  cleanup: boolean;
+  cleanupModel: string;
+};
+
+// Env vars (OPENCODE_VOICE_*) are only used to seed the FIRST run. After that,
+// what you set via "Voice input settings…" in the TUI wins and persists.
+const DEFAULT_SETTINGS: Settings = {
+  asrUrl: (process.env.OPENCODE_VOICE_ASR_URL as string | undefined) ?? "http://192.168.1.65:8080",
+  ollamaUrl: (process.env.OPENCODE_VOICE_OLLAMA_URL as string | undefined) ?? "http://192.168.1.65:11434",
+  asrLang: process.env.OPENCODE_VOICE_ASR_LANG ?? "cs",
+  translate: (process.env.OPENCODE_VOICE_TRANSLATE ?? "1") !== "0",
+  translateSrc: process.env.OPENCODE_VOICE_TRANSLATE_SRC ?? "cs",
+  translateTgt: process.env.OPENCODE_VOICE_TRANSLATE_TGT ?? "en",
+  cleanup: (process.env.OPENCODE_VOICE_CLEANUP ?? "1") !== "0",
+  cleanupModel: process.env.OPENCODE_VOICE_CLEANUP_MODEL ?? "qwen2.5:7b-instruct-q4_K_M",
+};
+
 const API_KEY = process.env.OPENCODE_VOICE_ASR_KEY ?? undefined;
 const MAX_SECONDS = Math.max(10, Number(process.env.OPENCODE_VOICE_MAX_SECONDS ?? 120));
 // Audio capture source. Defaults to your Jabra Link 370 ALSA device.
 const AUDIO_BACKEND = (process.env.OPENCODE_VOICE_AUDIO_BACKEND ?? "alsa") as "alsa" | "pulse" | "auto";
 const AUDIO_DEVICE = process.env.OPENCODE_VOICE_AUDIO_DEVICE ?? "front:CARD=J370,DEV=0";
-// Source language of your dictation (Parakeet TDT v3 supports cs, de, en, ...).
-const ASR_LANG = process.env.OPENCODE_VOICE_ASR_LANG ?? "cs";
-// Optional translation step: NMT on the same NeMo server (cs -> en by default).
-const TRANSLATE_ENABLED = (process.env.OPENCODE_VOICE_TRANSLATE ?? "1") !== "0";
-const TRANSLATE_URL = process.env.OPENCODE_VOICE_TRANSLATE_URL ?? ASR_URL;
-const TRANSLATE_SRC = process.env.OPENCODE_VOICE_TRANSLATE_SRC ?? "cs";
-const TRANSLATE_TGT = process.env.OPENCODE_VOICE_TRANSLATE_TGT ?? "en";
 const TRANSLATE_TIMEOUT_MS = Math.max(5000, Number(process.env.OPENCODE_VOICE_TRANSLATE_TIMEOUT_MS ?? 15000));
-// Optional cleanup pass of the (translated) transcript via a local Ollama model.
-const CLEANUP_ENABLED = (process.env.OPENCODE_VOICE_CLEANUP ?? "1") !== "0";
-const CLEANUP_URL = process.env.OPENCODE_VOICE_CLEANUP_URL ?? "http://192.168.1.65:11434";
-const CLEANUP_MODEL = process.env.OPENCODE_VOICE_CLEANUP_MODEL ?? "qwen2.5:7b-instruct-q4_K_M";
 const CLEANUP_TIMEOUT_MS = Math.max(5000, Number(process.env.OPENCODE_VOICE_CLEANUP_TIMEOUT_MS ?? 20000));
 // Test hook: if set, skip the ASR request and use this fixed transcript.
 const FAKE_TEXT = process.env.OPENCODE_VOICE_FAKE_TEXT ?? "";
@@ -198,6 +216,100 @@ export default Plugin.define({
       initial: { phase: "idle", seconds: 0 },
     });
 
+    // Durable settings, persisted in the OpenCode TUI storage ("voice.settings").
+    // Seeded from env vars on first run; after that, whatever you set in the TUI wins.
+    const [settings, setSettings] = pluginCtx.storage.store<Settings>("voice.settings", {
+      initial: { ...DEFAULT_SETTINGS },
+    });
+    const patchSettings = (patch: Partial<Settings>) =>
+      setSettings((draft) => {
+        Object.assign(draft, patch);
+      });
+    const onOff = (v: boolean) => (v ? "ON" : "OFF");
+    const toggleTranslation = async () => {
+      const next = !settings.translate;
+      patchSettings({ translate: next });
+      await pluginCtx.ui.toast.show({ variant: "info", message: `Translation ${onOff(next)}` });
+    };
+
+    async function promptValue(title: string, value: string, placeholder?: string): Promise<string | undefined> {
+      const v = await pluginCtx.ui.dialog.prompt({ title, placeholder: placeholder ?? value, value });
+      const t = v?.trim();
+      return t ? t : undefined;
+    }
+
+    async function openSettings(): Promise<void> {
+      for (;;) {
+        const choice = await pluginCtx.ui.dialog.select({
+          title: "Voice input settings",
+          placeholder: "Pick a setting to change (Esc to close)",
+          options: [
+            { title: `NeMo server URL: ${settings.asrUrl}`, value: "asr", description: "Where /v1/audio/transcriptions and /v1/translations live" },
+            { title: `ASR language: ${settings.asrLang}`, value: "asrLang", description: "Language of your dictation (e.g. cs, en, de)" },
+            { title: `Translate speech to English: ${onOff(settings.translate)}`, value: "translate", description: "Translate before the cleanup pass via the NeMo NMT model" },
+            { title: `Translation languages: ${settings.translateSrc} → ${settings.translateTgt}`, value: "langs", description: "Source and target language codes for the NMT model" },
+            { title: `Ollama server URL: ${settings.ollamaUrl}`, value: "ollama", description: "Where /api/chat lives for the cleanup model" },
+            { title: `Cleanup model: ${settings.cleanupModel}`, value: "cleanupModel", description: "Ollama model used for the cleanup pass" },
+            { title: `Cleanup pass: ${onOff(settings.cleanup)}`, value: "cleanup", description: "Fix spelling/grammar/punctuation of the (translated) transcript" },
+            { title: "Reset everything to defaults", value: "reset", description: "Discard all changes and restore defaults" },
+          ],
+        });
+        if (choice === undefined) return; // Esc closes
+        switch (choice) {
+          case "asr": {
+            const v = await promptValue("NeMo-Speech.cpp base URL", settings.asrUrl, "http://host:8080");
+            if (v) await patchSettings({ asrUrl: v.replace(/\/+$/, "") });
+            break;
+          }
+          case "ollama": {
+            const v = await promptValue("Ollama base URL", settings.ollamaUrl, "http://host:11434");
+            if (v) await patchSettings({ ollamaUrl: v.replace(/\/+$/, "") });
+            break;
+          }
+          case "asrLang": {
+            const v = await promptValue("ASR language code", settings.asrLang, "cs");
+            if (v) await patchSettings({ asrLang: v });
+            break;
+          }
+          case "translate": {
+            await toggleTranslation();
+            break;
+          }
+          case "langs": {
+            const src = await promptValue("Source language (what you speak)", settings.translateSrc, "cs");
+            if (src === undefined) break; // cancelled
+            const tgt = await promptValue("Target language (model output)", settings.translateTgt, "en");
+            if (tgt === undefined) break;
+            await patchSettings({ translateSrc: src, translateTgt: tgt });
+            break;
+          }
+          case "cleanupModel": {
+            const v = await promptValue("Ollama cleanup model", settings.cleanupModel, "qwen2.5:7b-instruct-q4_K_M");
+            if (v) await patchSettings({ cleanupModel: v });
+            break;
+          }
+          case "cleanup": {
+            const next = !settings.cleanup;
+            await patchSettings({ cleanup: next });
+            await pluginCtx.ui.toast.show({ variant: "info", message: `Cleanup ${onOff(next)}` });
+            break;
+          }
+          case "reset": {
+            const ok = await pluginCtx.ui.dialog.confirm({
+              title: "Reset voice settings",
+              message: "Discard all settings and restore defaults?",
+              label: { confirm: "Reset", cancel: "Keep" },
+            });
+            if (ok) {
+              patchSettings({ ...DEFAULT_SETTINGS });
+              await pluginCtx.ui.toast.show({ variant: "info", message: "Voice settings reset to defaults" });
+            }
+            break;
+          }
+        }
+      }
+    }
+
     // Status indicator in the prompt footer area.
     const unclaim = pluginCtx.ui.slot({
       append: "prompt.footer.status",
@@ -227,6 +339,15 @@ export default Plugin.define({
             } else {
               await stopAndTranscribe(pluginCtx);
             }
+          },
+        },
+        {
+          id: `${PLUGIN_ID}.settings`,
+          title: "Voice input settings…",
+          palette: true,
+          slash: { name: "voice-settings" },
+          run: async () => {
+            await openSettings();
           },
         },
       ],
@@ -301,10 +422,10 @@ export default Plugin.define({
         const form = new FormData();
         form.append("file", new File([buf], "voice.wav", { type: "audio/wav" }));
         form.append("response_format", "json");
-        form.append("language", ASR_LANG);
+        form.append("language", settings.asrLang);
         const headers: Record<string, string> = {};
         if (API_KEY) headers["Authorization"] = `Bearer ${API_KEY}`;
-        const res = await fetch(`${ASR_URL}/v1/audio/transcriptions`, {
+        const res = await fetch(`${settings.asrUrl}/v1/audio/transcriptions`, {
           method: "POST",
           body: form,
           headers,
@@ -321,11 +442,11 @@ export default Plugin.define({
         } catch {}
         return;
       }
-      if (TRANSLATE_ENABLED && text) {
-        text = await translateText(text);
+      if (settings.translate && text) {
+        text = await translateText(text, settings);
       }
-      if (CLEANUP_ENABLED && text) {
-        text = await cleanupTranscript(text);
+      if (settings.cleanup && text) {
+        text = await cleanupTranscript(text, settings);
       }
       }
 
