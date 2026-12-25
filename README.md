@@ -56,7 +56,6 @@ Everything is editable from inside OpenCode — no restarts, no env vars needed:
   - Cleanup model name
   - Cleanup pass on/off
   - Reset everything to defaults
-- **`/voice-translate`** toggles the cs→en translation step on the fly.
 
 Settings are persisted by OpenCode itself in its TUI storage (`voice.settings`)
 and survive restarts. Env vars below only seed the **first** run; after that,
@@ -96,7 +95,6 @@ Ollama — there is no separate translate URL.
 - `Ctrl + M` — toggle recording on / off.
 - `Ctrl + P` → "Voice input" — palette fallback (same action).
 - `/voice-settings` — open the settings dialog.
-- `/voice-translate` — toggle cs→en translation.
 - After the transcript appears in the prompt, edit it, then press **Enter** to send.
 
 ## Fallbacks
